@@ -9,7 +9,7 @@
 <meta name="color-scheme" content="light dark" />
 <meta name="theme-color" content="#ffffff" id="metaTheme" />
 <link rel="icon" type="image/png" href="/assets/sofaj-favicon.png?v=sf-logo-20261111" data-brand-favicon />
-<link rel="stylesheet" href="/assets/sofaj-chat-theme.css?v=sf-20261111b" />
+<link rel="stylesheet" href="/assets/sofaj-chat-theme.css?v=sf-chat-actions-1" />
 <title>Chat — SOFAJ SMS PANEL</title>
 <script>
 /* Auth guard — chat is for Admin / Manager / Agent only (spec 3A).
@@ -134,6 +134,7 @@
 <div class="toast" id="errBox" role="alert" aria-live="assertive"></div>
 
 <!-- chat lock -->
+<div id="msgActions" class="msg-actions" role="group" aria-label="Message options" hidden><button type="button" data-scope="me">Delete for Me</button><button type="button" data-scope="everyone">Delete for Everyone</button></div>
 <div class="lockwrap" id="lockWrap" hidden role="dialog" aria-modal="true" aria-labelledby="lockTitle" aria-describedby="lockMsg" data-mode="locked">
   <div class="lockcard">
     <div class="lock-ico"><span data-ico="lock"></span></div>
@@ -608,13 +609,51 @@ function msgHTML(m, pos, enter){
           ? '<div class="who">'+esc(m.sender_name||('user#'+m.sender_id))+'</div>' : '';
   return '<div class="msg'+(m.mine?' mine':'')+(emo?' emoji-only':'')+(enter?' enter':'')+'" data-id="'+esc(m.id)+'" data-pos="'+pos+'">'
        + who
-       + '<button type="button" onclick="removeMessage('+Number(m.id)+',false)">Delete for Me</button>'+(m.mine?'<button type="button" onclick="removeMessage('+Number(m.id)+',true)">Delete for Everyone</button>':'')
+       + '<button type="button" class="msg-more" aria-label="Message options" aria-haspopup="true" aria-expanded="false">⌄</button>'
+
        + (hasTxt ? '<div class="txt" dir="auto">'+esc(m.body)+(inline ? foot : '')+'</div>' : '')
        + (hasAtt ? '<div class="att">'+m.attachments.map(attHTML).join('')+'</div>' : '')
        + (inline ? '' : foot)
        + '</div>';
 }
-window.removeMessage=function(id,all){if(!confirm(all?'Delete this message for everyone?':'Hide this message for you?'))return;api('/api/chatapp/messages/'+id+'?scope='+(all?'everyone':'me'),{method:'DELETE'}).then(function(){openConvSilent();loadConvs(true);}).catch(function(e){showErr(e.message);});};
+// Only server-confirmed receipts/events enter this set. An older in-flight history response must not resurrect them.
+var removedIds=new Set(), actionsVersion=0, actionTarget=null;
+function applyRemoval(r){if(!r||!Number.isSafeInteger(r.message_id))return;removedIds.add(r.message_id);
+ var t=convById(r.conversation_id);if(t&&t._msgs)t._msgs=t._msgs.filter(m=>m.id!==r.message_id);
+ if(current&&current.id===r.conversation_id&&current._msgs){current._msgs=current._msgs.filter(m=>m.id!==r.message_id);renderThread();}
+ if(actionTarget&&actionTarget.id===r.message_id)closeActions();
+}
+function closeActions(){var menu=$('msgActions');if(actionTarget)actionTarget.button.setAttribute('aria-expanded','false');actionTarget=null;menu.hidden=true;}
+function openActions(row,keyboard){
+  if(!current)return;closeActions();var button=row.querySelector('.msg-more'),menu=$('msgActions');
+  actionTarget={button:button,id:Number(row.dataset.id),conversation:current.id};
+  button.setAttribute('aria-expanded','true');menu.querySelector('[data-scope="everyone"]').hidden=!row.classList.contains('mine');menu.hidden=false;
+  var rect=button.getBoundingClientRect();menu.style.left=Math.max(6,Math.min(rect.right-menu.offsetWidth,innerWidth-menu.offsetWidth-6))+'px';
+  menu.style.top=Math.max(6,rect.bottom+menu.offsetHeight+6<=innerHeight?rect.bottom+3:rect.top-menu.offsetHeight-3)+'px';
+  if(keyboard)menu.querySelector('button').focus();
+}
+function installActions(){
+  var box=$('msgs'),menu=$('msgActions'),hold=null,timer=null,opened=null;
+  function cancel(){clearTimeout(timer);hold=null;}
+  box.addEventListener('click',function(e){var btn=e.target.closest('.msg-more');if(btn){if(actionTarget&&actionTarget.button===btn){closeActions();return;}openActions(btn.closest('.msg'),e.detail===0);} });
+  document.addEventListener('pointerdown',function(e){if(actionTarget&&!menu.contains(e.target)&&!actionTarget.button.contains(e.target))closeActions();});
+  document.addEventListener('keydown',function(e){if(e.key==='Escape'&&actionTarget){var b=actionTarget.button;closeActions();b.focus();}});
+  box.addEventListener('pointerdown',function(e){cancel();opened=null;if(e.pointerType!=='touch'||!e.isPrimary||e.target.closest('button,a')||!getSelection().isCollapsed)return;
+    var row=e.target.closest('.msg');if(!row)return;hold={x:e.clientX,y:e.clientY};timer=setTimeout(function(){if(hold&&row.isConnected&&getSelection().isCollapsed){openActions(row,false);opened=row;}cancel();},550);
+  },{passive:true});
+  box.addEventListener('pointermove',function(e){if(hold&&Math.hypot(e.clientX-hold.x,e.clientY-hold.y)>8)cancel();},{passive:true});
+  ['pointerup','pointercancel'].forEach(function(type){document.addEventListener(type,cancel);});
+  document.addEventListener('selectionchange',function(){if(!getSelection().isCollapsed){cancel();if(opened){closeActions();opened=null;}}});
+  box.addEventListener('scroll',function(){cancel();closeActions();},{passive:true});window.addEventListener('resize',closeActions);
+  menu.addEventListener('click',async function(e){var btn=e.target.closest('[data-scope]'),t=actionTarget;if(!btn||!t)return;var scope=btn.dataset.scope;closeActions();
+    if(actionsVersion!==1){showErr('Chat server update required. Deploy the matching backend and restart the service.');return;}
+    if(!confirm(scope==='everyone'?'Delete this message for everyone?':'Hide this message for you?'))return;
+    try{var r=await api('/api/chatapp/conversations/'+t.conversation+'/messages',{method:'POST',body:{action:'remove-message',message_id:t.id,scope:scope}});
+      if(!r||!r.ok||!r.removed||r.removed.message_id!==t.id||r.removed.scope!==scope||r.removed.conversation_id!==t.conversation)throw Error('Server did not confirm deletion.');
+      applyRemoval(r.removed);loadConvs(true);
+    }catch(err){showErr(err.message);}
+  });
+}
 function dayHTML(d){ return '<div class="day" role="separator">'+esc(d)+'</div>'; }
 function newDivHTML(n){ return '<div class="newdiv" id="newDivider" role="separator"><span>'+n+' new message'+(n===1?'':'s')+'</span></div>'; }
 
@@ -857,7 +896,7 @@ function fetchMessages(id, unreadAtOpen){
   var st = ui(id);
   return api('/api/chatapp/conversations/'+id+'/messages?limit=100').then(function(r){
     var tgt = convById(id) || current;
-    tgt._msgs = r.messages || [];
+    tgt._msgs = (r.messages || []).filter(m=>!removedIds.has(m.id));
     /* Mark where the unread block starts: the last N messages from the other party. */
     if(unreadAtOpen){
       var inbound = tgt._msgs.filter(function(m){ return !m.mine; });
@@ -925,6 +964,7 @@ function loadConvs(silent){
 function doLoadConvs(silent){
   return api('/api/chatapp/conversations').then(function(r){
     var prev = {}; convs.forEach(function(c){ prev[c.id]=c._msgs; });
+    actionsVersion=r.message_actions_version||0;
     convs = r.conversations || [];
     convs.forEach(function(c){ if(prev[c.id]) c._msgs = prev[c.id]; });
     if(current){
@@ -1122,12 +1162,13 @@ function startStream(){
     if(helloSeen){ loadConvs(true); if(current) openConvSilent(); }
     helloSeen = true;
   });
-  es.addEventListener('removed',function(){openConvSilent();loadConvs(true);});
+  es.addEventListener('removed',function(e){try{applyRemoval(JSON.parse(e.data));}catch(_){}loadConvs(true);});
   es.addEventListener('message', function(ev){
     try{
       var m = JSON.parse(ev.data);
       /* Sound only for a live inbound message from the other party. The
          dedupe below also stops a reconnect replay from sounding twice. */
+      if(removedIds.has(m.id))return;
       Sound.incoming(m);
       if(!current || m.conversation_id !== current.id){ loadConvs(true); return; }
       if(!current._msgs){ ui(current.id).dirty = true; return; }   /* still loading: the fetch will be repeated */
@@ -1156,7 +1197,7 @@ function openConvSilent(){
   var id = current.id;
   silentRun = api('/api/chatapp/conversations/'+id+'/messages?limit=100').then(function(r){
     var tgt = convById(id);
-    if(tgt){ tgt._msgs = r.messages || []; if(current && current.id === id){ current = tgt; renderThread(); } }
+    if(tgt){ tgt._msgs = (r.messages || []).filter(m=>!removedIds.has(m.id)); if(current && current.id === id){ current = tgt; renderThread(); } }
   }).catch(function(){}).then(function(){
     silentRun = null;
     if(silentNext){ silentNext = false; openConvSilent(); }
@@ -1466,6 +1507,7 @@ function initViewport(){
 
 /* ---------------- boot ---------------- */
 function start(){
+  installActions();
   TOKEN = window.__CHAT_BOOT.token;
   ME    = window.__CHAT_BOOT.me;
   ROLE  = window.__CHAT_BOOT.role;

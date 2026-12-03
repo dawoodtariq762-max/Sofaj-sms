@@ -715,3 +715,8 @@ html.ams-dark .lockcard,body.ams-dark .lockcard{ border-color:#1f3466; }
   background:rgba(255,255,255,.18); color:#fff; cursor:pointer; display:grid; place-items:center;
 }
 .imgl-x .ico{ width:18px; height:18px; }
+/* One quiet affordance per bubble; the action sheet lives outside the scrolling log. */
+.msg .msg-more{float:right;margin:-3px -7px 0 4px;background:transparent;border:0;color:inherit;font:600 16px/24px system-ui;width:26px;height:26px;cursor:pointer;opacity:.72;border-radius:6px}
+.msg .msg-more:hover,.msg .msg-more:focus-visible{opacity:1;background:rgba(127,127,127,.12)}
+.msg-actions{position:fixed;z-index:1000;display:grid;padding:4px;border:1px solid var(--ch-line);border-radius:9px;background:var(--ch-surface);color:var(--ch-ink);box-shadow:0 4px 16px #121d3224}
+.msg-actions[hidden],.msg-actions button[hidden]{display:none}.msg-actions button{border:0;background:transparent;color:inherit;text-align:left;font:inherit;font-size:13px;padding:8px 12px;border-radius:6px;cursor:pointer}.msg-actions button:hover,.msg-actions button:focus-visible{background:var(--ch-surface-2)}

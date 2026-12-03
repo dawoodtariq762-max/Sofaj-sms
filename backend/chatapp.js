@@ -339,7 +339,7 @@ module.exports = function mountChatApp(app, deps) {
     try {
       const u = req.user;
       const rows=db.all('SELECT * FROM chat_conversations WHERE a_id=? OR b_id=? ORDER BY last_message_at DESC',[u.id,u.id]).filter(c=>canAccessConversation(u,c)).map(c=>convRow(c,u));
-      res.json({ ok: true, conversations: rows, total_unread: rows.reduce((s, c) => s + c.unread, 0) });
+      res.json({ ok: true, message_actions_version: 1, conversations: rows, total_unread: rows.reduce((s, c) => s + c.unread, 0) });
     } catch (e) { res.status(500).json({ error: 'Could not load conversations.' }); }
   });
 
@@ -464,6 +464,19 @@ module.exports = function mountChatApp(app, deps) {
     } catch (e) { res.status(500).json({ error: 'Could not load messages.' }); }
   });
 
+  // Verify both the message and the conversation before writing a visibility marker.
+  function removeMessage(req,res,messageId,scope,expectedConversation){
+    if(!Number.isSafeInteger(messageId)||messageId<=0||!['me','everyone'].includes(scope))
+      return res.status(400).json({error:'Invalid message or deletion scope.'});
+    const m=db.get('SELECT id,conversation_id,sender_id FROM chat_messages WHERE id=?',[messageId]);
+    const c=m&&db.get('SELECT * FROM chat_conversations WHERE id=?',[m.conversation_id]);
+    if(!canAccessConversation(req.user,c)||(expectedConversation!==null&&expectedConversation!==c.id)||
+       (scope==='everyone'&&m.sender_id!==req.user.id))return res.status(403).json({error:'Not authorised to remove this message.'});
+    db.run('INSERT OR IGNORE INTO chat_hidden(message_id,user_id) VALUES (?,?)',[m.id,scope==='everyone'?0:req.user.id]);
+    const receipt={message_id:m.id,conversation_id:c.id,scope};
+    for(const uid of (scope==='everyone'?[c.a_id,c.b_id]:[req.user.id]))pushTo(uid,'removed',{message_id:m.id,conversation_id:c.id});
+    return res.json({ok:true,removed:receipt});
+  }
   /** Send. client_msg_id lets a retry after a dropped connection dedupe safely (3J). */
   app.post('/api/chatapp/conversations/:id/messages', authRequired, sendLimit, (req, res) => {
     try {
@@ -472,6 +485,7 @@ module.exports = function mountChatApp(app, deps) {
       if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
       if (!canAccessConversation(req.user, conv)) return res.status(403).json({ error: 'Not authorised.' });
 
+      if(req.body?.action==='remove-message')return removeMessage(req,res,req.body.message_id,req.body.scope,id);
       const body = String(req.body?.body || '').slice(0, BODY_MAX);
       const attIds = Array.isArray(req.body?.attachment_ids) ? req.body.attachment_ids : [];
       if (!body.trim() && !attIds.length) return res.status(400).json({ error: 'Message is empty.' });
@@ -527,17 +541,14 @@ module.exports = function mountChatApp(app, deps) {
         attachments: db.all('SELECT id, orig_name name, mime, size_bytes size FROM chat_attachments WHERE message_id=?', [msgId])
           .map(a => ({ ...a, url: `/api/chatapp/attachments/${a.id}/download` })),
       };
-      pushTo(otherId, 'message', payload);
+      pushTo(otherId, 'message', { ...payload, mine:false });
 
       res.json({ ok: true, message: payload });
     } catch (e) { res.status(500).json({ error: 'Could not send message.' }); }
   });
 
   app.delete('/api/chatapp/messages/:id',authRequired,chatLimit,(req,res)=>{
-    const m=db.get('SELECT * FROM chat_messages WHERE id=?',[req.params.id]);const c=m&&db.get('SELECT * FROM chat_conversations WHERE id=?',[m.conversation_id]);
-    if(!canAccessConversation(req.user,c))return res.sendStatus(403);
-    const all=req.query.scope==='everyone';if(all&&m.sender_id!==req.user.id)return res.sendStatus(403);
-    db.run('INSERT OR IGNORE INTO chat_hidden VALUES (?,?)',[m.id,all?0:req.user.id]);for(const id of (all?[c.a_id,c.b_id]:[req.user.id]))pushTo(id,'removed',{conversation_id:c.id});res.json({ok:true});
+    return removeMessage(req,res,Number(req.params.id),req.query.scope,null);
   });
   /** Explicit read — only called when the recipient actually opens the thread (3F). */
   app.post('/api/chatapp/conversations/:id/read', authRequired, chatLimit, (req, res) => {
@@ -590,7 +601,7 @@ module.exports = function mountChatApp(app, deps) {
     markOnline(req.user.id);
 
     const hb = setInterval(() => {
-      try { res.write(': ping\\n\\n'); touchPresence(req.user.id); } catch (_) {}
+      try { res.write(': ping\n\n'); touchPresence(req.user.id); } catch (_) {}
     }, 25000);
 
     req.on('close', () => {
